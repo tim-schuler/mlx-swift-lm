@@ -159,4 +159,36 @@ struct ReasoningConfigTests {
                 endingPrompt: prompt.tokens, tokenizer: Self.tokenizer)
                 == PrefilledReasoningBlock(tokenCount: prompt.tail, isOpen: true))
     }
+
+    private static let channelTokenizer = ScriptedTokenizer(
+        corpus: ["Hello", "thought", "content", "quoted", "\n"], template: ChatMLTemplate(),
+        specials: ["<|channel>", "<channel|>"])
+
+    /// A prompt of "Hello" followed by `tail` in Gemma 4's channel protocol.
+    private static func channelPrompt(_ tail: [String]) -> (tokens: [Int], tail: Int) {
+        let tail = tail.flatMap { channelTokenizer.encode(text: $0, addSpecialTokens: false) }
+        return (channelTokenizer.encode(text: "Hello", addSpecialTokens: false) + tail, tail.count)
+    }
+
+    @Test func `a closed channel holding only its label turns reasoning off`() {
+        let prompt = Self.channelPrompt(["<|channel>", "thought", "\n", "<channel|>"])
+        #expect(
+            ReasoningConfig.gemma4.prefilledBlock(
+                endingPrompt: prompt.tokens, tokenizer: Self.channelTokenizer)
+                == PrefilledReasoningBlock(tokenCount: prompt.tail, isOpen: false))
+    }
+
+    @Test(arguments: [
+        ["<|channel>", "thought", "\n", "quoted", "<channel|>"],
+        ["<|channel>", "content", "\n", "<channel|>"],
+        ["<|channel>", "thought", "\n", "<channel|>", "Hello"],
+    ])
+    func `a channel with content, a response label, or text after it is not prefilled`(
+        tail: [String]
+    ) {
+        #expect(
+            ReasoningConfig.gemma4.prefilledBlock(
+                endingPrompt: Self.channelPrompt(tail).tokens, tokenizer: Self.channelTokenizer)
+                == nil)
+    }
 }

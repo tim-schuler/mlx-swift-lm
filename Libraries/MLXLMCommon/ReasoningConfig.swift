@@ -252,6 +252,18 @@ struct PrefilledReasoningBlock: Equatable {
 }
 
 extension ReasoningConfig {
+    /// Whether `body` is a reasoning channel's label and nothing else before the end delimiter,
+    /// as in Gemma 4's `<|channel>thought\n<channel|>`.
+    private func isEmptyChannel(_ body: String) -> Bool {
+        guard let channel, body.hasSuffix(endDelimiter) else { return false }
+        let inner = body.dropLast(endDelimiter.count)
+        guard inner.hasSuffix(channel.labelTerminator) else { return false }
+        let label = inner.dropLast(channel.labelTerminator.count)
+        return !label.isEmpty && label.count <= channel.maxLabelLength
+            && !label.contains(where: \.isWhitespace)
+            && !channel.responseLabels.contains(String(label))
+    }
+
     /// The shortest token tail covering an empty or open reasoning block at the prompt's end.
     func prefilledBlock(endingPrompt promptTokens: [Int], tokenizer: any Tokenizer)
         -> PrefilledReasoningBlock?
@@ -262,7 +274,8 @@ extension ReasoningConfig {
                 tokenIds: Array(promptTokens.suffix(count)), skipSpecialTokens: false
             ).trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let longestBlock = startDelimiter.count + endDelimiter.count
+        let longestBlock =
+            startDelimiter.count + (channel?.maxLabelLength ?? 0) + endDelimiter.count
         var count = 1
         var lower = 1
         while true {
@@ -270,7 +283,9 @@ extension ReasoningConfig {
             if let start = tail.range(of: startDelimiter, options: .backwards) {
                 let body = tail[start.upperBound...]
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                guard body.isEmpty || body == endDelimiter else { return nil }
+                guard body.isEmpty || body == endDelimiter || isEmptyChannel(body) else {
+                    return nil
+                }
                 var upper = count
                 while lower < upper {
                     let middle = lower + (upper - lower) / 2
