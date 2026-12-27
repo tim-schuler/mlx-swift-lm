@@ -38,15 +38,15 @@ struct Gemma4WarmImagePrefillTests {
         let cold = try Self.suffixLogits(
             model.prepare(
                 Self.input(tokens, image: image), cache: coldCache, state: nil,
-                prefill: .init(stepSize: 512)), count: suffixCount)
+                prefill: .init(chunking: .unchunked)), count: suffixCount)
 
         let warmCache = try model.newCache(parameters: nil)
         _ = try model.prepare(
-            Self.input(prefix), cache: warmCache, state: nil, prefill: .init(stepSize: 512))
+            Self.input(prefix), cache: warmCache, state: nil, prefill: .init(chunking: .unchunked))
         let warm = try Self.suffixLogits(
             model.prepare(
                 Self.input(Array(tokens[prefixLength...]), image: image), cache: warmCache,
-                state: nil, prefill: .init(stepSize: 512)), count: suffixCount)
+                state: nil, prefill: .init(chunking: .unchunked)), count: suffixCount)
 
         #expect(warmCache.map(\.offset) == coldCache.map(\.offset))
         let drift = Self.maxDrift(warm, cold)
@@ -69,18 +69,19 @@ struct Gemma4WarmImagePrefillTests {
         let cold = try Self.suffixLogits(
             model.prepare(
                 full, cache: try model.newCache(parameters: nil), state: nil,
-                prefill: .init(stepSize: 512)), count: suffixCount)
+                prefill: .init(chunking: .unchunked)), count: suffixCount)
 
         let warmCache = try model.newCache(parameters: nil)
         _ = try model.prepare(
             Self.input(firstTurn, image: LMInput.ProcessedImage(pixels: first)),
-            cache: warmCache, state: nil, prefill: .init(stepSize: 512))
+            cache: warmCache, state: nil, prefill: .init(chunking: .unchunked))
         let suffix = try #require(
             model.splitPreparedInput(full, droppingFirst: firstTurn.count))
         #expect(suffix.text.tokens.asArray(Int.self) == Array(tokens[firstTurn.count...]))
         #expect(suffix.image?.pixels.dim(0) == 1)
         let warm = try Self.suffixLogits(
-            model.prepare(suffix, cache: warmCache, state: nil, prefill: .init(stepSize: 512)),
+            model.prepare(
+                suffix, cache: warmCache, state: nil, prefill: .init(chunking: .unchunked)),
             count: suffixCount)
 
         let drift = Self.maxDrift(warm, cold)
@@ -117,6 +118,72 @@ struct Gemma4WarmImagePrefillTests {
 
         let drift = Self.maxDrift(warm, cold)
         #expect(drift < Self.tolerance, "warm and cold logits differ by \(drift)")
+    }
+
+    /// The default prefill reads a prompt with images in several forwards. It must agree with
+    /// the single-forward reference, and it returns only the logits the caller samples from.
+    @Test(arguments: [true, false], [3, 8, 512])
+    func chunkedImagePrefillMatchesUnchunked(bidirectional: Bool, stepSize: Int) throws {
+        let model = try Self.makeGemma4(bidirectional: bidirectional)
+        let tokens =
+            Self.text(9, seed: 15) + Self.imageBlock() + Self.text(2, seed: 16)
+            + Self.imageBlock() + Self.imageBlock() + Self.text(11, seed: 17)
+        let image = LMInput.ProcessedImage(
+            pixels: concatenated((0 ..< 3).map { Self.pixels(seed: $0) }))
+        try Self.expectChunkedMatchesUnchunked(
+            model, Self.input(tokens, image: image), count: tokens.count, stepSize: stepSize)
+    }
+
+    @Test(arguments: [3, 8, 512])
+    func unifiedChunkedImagePrefillMatchesUnchunked(stepSize: Int) throws {
+        let model = try Self.makeUnified()
+        let tokens =
+            Self.text(9, seed: 15) + Self.imageBlock() + Self.imageBlock() + Self.text(11, seed: 17)
+        let image = LMInput.ProcessedImage(
+            pixels: concatenated([Self.patches(seed: 0), Self.patches(seed: 1)]),
+            positionIds: concatenated([Self.patchPositions(), Self.patchPositions(shift: 1)]))
+        try Self.expectChunkedMatchesUnchunked(
+            model, Self.input(tokens, image: image), count: tokens.count, stepSize: stepSize)
+    }
+
+    @Test func chunksKeepImagesWhole() {
+        func types(_ runs: (Int32, Int)...) -> [Int32] {
+            runs.flatMap { Array(repeating: $0.0, count: $0.1) }
+        }
+        #expect(gemma4MultimodalChunks(tokenTypeIds: [], stepSize: 4) == [])
+        // Text alone is cut at the step size.
+        #expect(
+            gemma4MultimodalChunks(tokenTypeIds: types((0, 9)), stepSize: 4) == [
+                0 ..< 4, 4 ..< 8, 8 ..< 9,
+            ])
+        // An image larger than the step is one chunk.
+        #expect(
+            gemma4MultimodalChunks(tokenTypeIds: types((0, 2), (1, 6), (0, 3)), stepSize: 4)
+                == [0 ..< 2, 2 ..< 8, 8 ..< 11])
+        // Small images share a chunk as long as they fit.
+        #expect(
+            gemma4MultimodalChunks(
+                tokenTypeIds: types((1, 2), (0, 1), (1, 2), (0, 1), (1, 2)), stepSize: 5)
+                == [0 ..< 5, 5 ..< 8])
+        // Audio switches the vision mask off for the whole forward, so nothing is cut.
+        #expect(
+            gemma4MultimodalChunks(tokenTypeIds: types((1, 6), (3, 6)), stepSize: 4) == [0 ..< 12])
+    }
+
+    /// Progress of an image prompt rises per forward and ends at the prompt's length.
+    @Test func imagePrefillReportsProgressPerChunk() throws {
+        let model = try Self.makeGemma4(bidirectional: true)
+        let tokens = Self.text(9, seed: 18) + Self.imageBlock() + Self.text(11, seed: 19)
+        final class Log: @unchecked Sendable { var processed: [Int] = [] }
+        let log = Log()
+        var prefill = PrefillParameters(stepSize: 8)
+        prefill.progress = { processed, _ in log.processed.append(processed) }
+        _ = try model.prepare(
+            Self.input(tokens, image: LMInput.ProcessedImage(pixels: Self.pixels(seed: 0))),
+            cache: try model.newCache(parameters: nil), state: nil, prefill: prefill)
+        #expect(log.processed.count > 1)
+        #expect(log.processed == log.processed.sorted())
+        #expect(log.processed.last == tokens.count)
     }
 
     @Test func splitKeepsFramesOfTheSuffixImages() throws {
@@ -250,7 +317,7 @@ struct Gemma4WarmImagePrefillTests {
         let cold = try Self.suffixLogits(
             model.prepare(
                 full, cache: try model.newCache(parameters: nil), state: nil,
-                prefill: .init(stepSize: 512)), count: suffixCount)
+                prefill: .init(chunking: .unchunked)), count: suffixCount)
 
         let warmCache = try model.newCache(parameters: nil)
         _ = try model.prepare(
@@ -258,14 +325,15 @@ struct Gemma4WarmImagePrefillTests {
                 firstTurn,
                 image: LMInput.ProcessedImage(
                     pixels: patches[..<1], positionIds: positions[..<1])),
-            cache: warmCache, state: nil, prefill: .init(stepSize: 512))
+            cache: warmCache, state: nil, prefill: .init(chunking: .unchunked))
         let suffix = try #require(
             model.splitPreparedInput(full, droppingFirst: firstTurn.count))
         let keptPositions = try #require(suffix.image?.positionIds)
         #expect(all(keptPositions .== positions[1...]).item(Bool.self))
         #expect(suffix.image?.pixels.dim(0) == 1)
         let warm = try Self.suffixLogits(
-            model.prepare(suffix, cache: warmCache, state: nil, prefill: .init(stepSize: 512)),
+            model.prepare(
+                suffix, cache: warmCache, state: nil, prefill: .init(chunking: .unchunked)),
             count: suffixCount)
 
         let drift = Self.maxDrift(warm, cold)
@@ -312,6 +380,27 @@ struct Gemma4WarmImagePrefillTests {
         let logits = output.logits[0..., (length - count)..., 0...]
         eval(logits)
         return logits
+    }
+
+    private static func expectChunkedMatchesUnchunked(
+        _ model: any LanguageModel, _ input: LMInput, count: Int, stepSize: Int
+    ) throws {
+        let wholeCache = try model.newCache(parameters: nil)
+        let whole = try suffixLogits(
+            model.prepare(
+                input, cache: wholeCache, state: nil, prefill: .init(chunking: .unchunked)),
+            count: 1)
+        let cache = try model.newCache(parameters: nil)
+        let result = try model.prepare(
+            input, cache: cache, state: nil, prefill: .init(stepSize: stepSize))
+        guard case .logits(let output) = result else {
+            throw Gemma4WarmPrefillTestError.expectedLogits
+        }
+        #expect(output.logits.dim(1) == 1)
+        #expect(cache.map(\.offset) == wholeCache.map(\.offset))
+        #expect(cache.allSatisfy { $0.offset == count })
+        let drift = maxDrift(try suffixLogits(result, count: 1), whole)
+        #expect(drift < tolerance, "chunked and single-forward logits differ by \(drift)")
     }
 
     private static func maxDrift(_ a: MLXArray, _ b: MLXArray) -> Float {

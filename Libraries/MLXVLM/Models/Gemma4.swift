@@ -165,6 +165,89 @@ private func gemma4PrepareTextOnly(
     return .logits(result)
 }
 
+/// Splits a multimodal prompt into prefill chunks of at most `stepSize` positions.
+///
+/// An image's soft tokens stay in one chunk, because they attend to each other in both
+/// directions, so a chunk grows past `stepSize` when an image does. A prompt with audio is
+/// one chunk: audio turns the bidirectional mask off for the whole forward.
+func gemma4MultimodalChunks(tokenTypeIds: [Int32], stepSize: Int) -> [Range<Int>] {
+    let count = tokenTypeIds.count
+    guard count > 0 else { return [] }
+    if tokenTypeIds.contains(3) { return [0 ..< count] }
+
+    func isVision(_ index: Int) -> Bool { tokenTypeIds[index] == 1 || tokenTypeIds[index] == 2 }
+
+    var chunks: [Range<Int>] = []
+    var start = 0
+    var position = 0
+    while position < count {
+        // The next piece that must not be split: one text position or one vision block.
+        var end = position + 1
+        if isVision(position) {
+            while end < count, isVision(end) { end += 1 }
+        }
+        if end - start > stepSize, position > start {
+            chunks.append(start ..< position)
+            start = position
+        }
+        position = end
+    }
+    chunks.append(start ..< count)
+    return chunks
+}
+
+/// Prefills merged text and media embeddings chunk by chunk, so memory follows the largest
+/// image instead of the whole prompt. Returns the logits of the last position only, except
+/// under ``PrefillParameters/Chunking/unchunked``, the single-forward reference.
+private func gemma4PrepareMultimodal(
+    inputsEmbeds: MLXArray,
+    perLayerInputs: MLXArray?,
+    tokenTypeIds: MLXArray,
+    cache: [any KVCache],
+    prefill: PrefillParameters,
+    languageModel: Gemma4TextLanguageModel
+) throws -> PrepareResult {
+    let total = inputsEmbeds.dim(1)
+    if case .unchunked = prefill.chunking {
+        let result = languageModel(
+            nil, cache: cache, inputsEmbeds: inputsEmbeds, perLayerInputs: perLayerInputs,
+            tokenTypeIds: tokenTypeIds)
+        prefill.progress?(total, total)
+        return .logits(result)
+    }
+
+    // Finish the vision tower first: its graph would otherwise stay alive in every chunk.
+    eval([inputsEmbeds, tokenTypeIds] + [perLayerInputs].compactMap { $0 })
+    Memory.clearCache()
+
+    func forward(_ range: Range<Int>, lastLogitOnly: Bool) -> LMOutput {
+        languageModel(
+            nil, cache: cache, inputsEmbeds: inputsEmbeds[0..., range, 0...],
+            perLayerInputs: perLayerInputs.map { $0[0..., range] },
+            tokenTypeIds: tokenTypeIds[0..., range], lastLogitOnly: lastLogitOnly)
+    }
+
+    // Block boundaries come from one row; a batch goes through in one forward.
+    let chunks =
+        tokenTypeIds.dim(0) == 1
+        ? gemma4MultimodalChunks(
+            tokenTypeIds: tokenTypeIds[0].asArray(Int32.self),
+            stepSize: prefill.resolvedStepSize())
+        : [0 ..< total]
+    for chunk in chunks.dropLast() {
+        if prefill.checksCancellation { try Task.checkCancellation() }
+        autoreleasepool {
+            _ = forward(chunk, lastLogitOnly: true)
+            eval(cache)
+            prefill.progress?(chunk.upperBound, total)
+            Memory.clearCache()
+        }
+    }
+    let result = forward((chunks.last?.lowerBound ?? 0) ..< total, lastLogitOnly: true)
+    prefill.progress?(total, total)
+    return .logits(result)
+}
+
 private func gemma4BlockSequenceIdsForMask(_ tokenTypeIds: MLXArray) -> MLXArray {
     let isVision = (tokenTypeIds .== 1) | (tokenTypeIds .== 2)
     let sequenceLength = isVision.dim(1)
@@ -1263,7 +1346,8 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider, InputOnly
         perLayerInputs: MLXArray? = nil,
         tokenTypeIds: MLXArray? = nil,
         mask: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
-        emitDrafterState: Bool = false
+        emitDrafterState: Bool = false,
+        lastLogitOnly: Bool = false
     ) -> LMOutput {
         let (hidden, sharedKV, sharedKVSources) = model(
             inputs, inputsEmbeds: inputsEmbeds, mask: mask, cache: cache?.map { $0 as KVCache? },
@@ -1271,11 +1355,13 @@ final class Gemma4TextLanguageModel: Module, KVCacheDimensionProvider, InputOnly
             tokenTypeIds: tokenTypeIds,
             emitDrafterState: emitDrafterState
         )
+        // Logits cost the vocabulary size per position.
+        let head = lastLogitOnly ? hidden[0..., (-1)..., 0...] : hidden
         let logits: MLXArray
         if let lmHead {
-            logits = lmHead(hidden)
+            logits = lmHead(head)
         } else {
-            logits = model.embedTokens.asLinear(hidden)
+            logits = model.embedTokens.asLinear(head)
         }
         let softcappedLogits: MLXArray
         if let finalLogitSoftcapping, finalLogitSoftcapping > 0 {
@@ -1507,7 +1593,13 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
             var perImageFeatures: [MLXArray] = []
             for (index, frame) in frames.enumerated() {
                 let imagePixels = pixels[index ..< index + 1, 0..., ..<frame.h, ..<frame.w]
-                perImageFeatures.append(visionTower(imagePixels))
+                let features = visionTower(imagePixels)
+                // One tower pass at a time: several at once add up in memory.
+                if frames.count > 1 {
+                    eval(features)
+                    Memory.clearCache()
+                }
+                perImageFeatures.append(features)
             }
             var imageFeatures =
                 perImageFeatures.count == 1
@@ -1591,16 +1683,10 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
         let convertedCache = cache.map { $0 }
         if input.image != nil || input.video != nil {
             let (inputsEmbeds, perLayerInputs, tokenTypeIds) = try multimodalInputs(input)
-            let result = languageModel(
-                nil,
-                cache: convertedCache,
-                inputsEmbeds: inputsEmbeds,
-                perLayerInputs: perLayerInputs,
-                tokenTypeIds: tokenTypeIds
-            )
-            let total = inputsEmbeds.dim(1)
-            prefill.progress?(total, total)
-            return .logits(result)
+            return try gemma4PrepareMultimodal(
+                inputsEmbeds: inputsEmbeds, perLayerInputs: perLayerInputs,
+                tokenTypeIds: tokenTypeIds, cache: convertedCache, prefill: prefill,
+                languageModel: languageModel)
         } else {
             return try gemma4PrepareTextOnly(
                 input, cache: convertedCache, prefill: prefill,
@@ -2105,16 +2191,10 @@ public final class Gemma4Unified: Module, VLMModel, KVCacheDimensionProvider,
         }
 
         let (inputsEmbeds, perLayerInputs, tokenTypeIds) = try multimodalInputs(input)
-        let result = languageModel(
-            nil,
-            cache: cache.map { $0 },
-            inputsEmbeds: inputsEmbeds,
-            perLayerInputs: perLayerInputs,
-            tokenTypeIds: tokenTypeIds
-        )
-        let total = inputsEmbeds.dim(1)
-        prefill.progress?(total, total)
-        return .logits(result)
+        return try gemma4PrepareMultimodal(
+            inputsEmbeds: inputsEmbeds, perLayerInputs: perLayerInputs,
+            tokenTypeIds: tokenTypeIds, cache: cache.map { $0 }, prefill: prefill,
+            languageModel: languageModel)
     }
 
     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
