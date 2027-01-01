@@ -509,6 +509,10 @@ public struct Gemma4Configuration: Codable, Sendable {
     public let visionSoftTokensPerVideoFrame: Int
     public let tieWordEmbeddings: Bool
 
+    /// The audio encoder, and whether it replaces the vision part.
+    package let audioConfiguration: Gemma4AudioConfiguration?
+    public let audioInsteadOfVision: Bool
+
     private let _vocabularySize: Int?
     private let _hiddenSize: Int?
     private let _padTokenId: Int?
@@ -520,6 +524,8 @@ public struct Gemma4Configuration: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case textConfiguration = "text_config"
         case visionConfiguration = "vision_config"
+        case audioConfiguration = "audio_config"
+        case audioInsteadOfVision = "audio_instead_of_vision"
         case modelType = "model_type"
         case quantization
         case imageTokenId = "image_token_id"
@@ -541,6 +547,8 @@ public struct Gemma4Configuration: Codable, Sendable {
             Gemma4TextConfiguration.self, forKey: CodingKeys.textConfiguration)
         visionConfiguration = try c.decode(
             Gemma4VisionConfiguration.self, forKey: CodingKeys.visionConfiguration)
+        audioInsteadOfVision = try c.decodeIfPresent(Bool.self, forKey: .audioInsteadOfVision) ?? false
+        audioConfiguration = audioInsteadOfVision ? try c.decodeIfPresent(Gemma4AudioConfiguration.self, forKey: .audioConfiguration) : nil
         modelType = try c.decodeIfPresent(String.self, forKey: CodingKeys.modelType) ?? "gemma4"
         quantization = try c.decodeIfPresent(
             BaseConfiguration.Quantization.self, forKey: CodingKeys.quantization)
@@ -1481,12 +1489,14 @@ package typealias Gemma4MultimodalEmbedder = MLXLMCommon.Gemma4MultimodalEmbedde
 public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, SuppressedTokensProviding,
     InputOnlyEmbeddingsProviding
 {
-    @ModuleInfo(key: "vision_tower") private var visionTower: Gemma4VisionModel
+    @ModuleInfo(key: "vision_tower") private var visionTower: Gemma4VisionModel?
     /// Module-internal — also reached by `Gemma4Assistant.swift` (drafter `bind()`
     /// walks here to cache the target's input embeddings, embed scale, and
     /// per-layer type metadata).
     @ModuleInfo(key: "language_model") var languageModel: Gemma4TextLanguageModel
-    @ModuleInfo(key: "embed_vision") private var embedVision: Gemma4MultimodalEmbedder
+    @ModuleInfo(key: "embed_vision") private var embedVision: Gemma4MultimodalEmbedder?
+    @ModuleInfo(key: "audio_tower") private var audioTower: Gemma4AudioModel?
+    @ModuleInfo(key: "embed_audio") private var embedAudio: Gemma4MultimodalEmbedder?
 
     public let config: Gemma4Configuration
 
@@ -1522,13 +1532,19 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
                 config.imageTokenId, config.audioTokenId,
                 config.boiTokenId, config.eoiTokenId,
             ].compactMap { $0 })
-        self._visionTower.wrappedValue = Gemma4VisionModel(config: config.visionConfiguration)
         self._languageModel.wrappedValue = Gemma4TextLanguageModel(config.textConfiguration)
-        self._embedVision.wrappedValue = Gemma4MultimodalEmbedder(
-            embeddingDim: config.visionConfiguration.hiddenSize,
-            textHiddenSize: config.textConfiguration.hiddenSize,
-            eps: config.visionConfiguration.rmsNormEps
-        )
+        if let audio = config.audioConfiguration {
+            self._audioTower.wrappedValue = Gemma4AudioModel(config: audio)
+            self._embedAudio.wrappedValue = Gemma4MultimodalEmbedder(
+                embeddingDim: audio.outputProjectionDimensions,
+                textHiddenSize: config.textConfiguration.hiddenSize, eps: audio.rmsNormEps)
+        } else {
+            self._visionTower.wrappedValue = Gemma4VisionModel(config: config.visionConfiguration)
+            self._embedVision.wrappedValue = Gemma4MultimodalEmbedder(
+                embeddingDim: config.visionConfiguration.hiddenSize,
+                textHiddenSize: config.textConfiguration.hiddenSize,
+                eps: config.visionConfiguration.rmsNormEps)
+        }
         super.init()
     }
 
@@ -1540,7 +1556,7 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
     /// `prepare` and `hiddenStates(_:)`.
     private func multimodalInputs(_ input: LMInput) throws -> (MLXArray, MLXArray?, MLXArray) {
         let (inputsEmbeds, perLayerInputs) = try getInputEmbeddings(
-            inputIds: input.text.tokens, image: input.image, video: input.video)
+            inputIds: input.text.tokens, image: input.image, video: input.video, audio: input.audio)
         let tokenTypeIds = gemma4TokenTypeIds(
             inputIds: input.text.tokens,
             imageTokenId: config.imageTokenId,
@@ -1552,7 +1568,8 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
     private func getInputEmbeddings(
         inputIds: MLXArray,
         image: LMInput.ProcessedImage? = nil,
-        video: LMInput.ProcessedVideo? = nil
+        video: LMInput.ProcessedVideo? = nil,
+        audio: LMInput.ProcessedAudio? = nil
     ) throws -> (MLXArray, MLXArray?) {
         var inputsEmbeds = languageModel.model.embedTokens(inputIds)
         inputsEmbeds =
@@ -1576,7 +1593,27 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
             perLayerInputs = languageModel.model.getPerLayerInputs(perLayerTokens)
         }
 
+        if let audio {
+            guard let audioTower, let embedAudio, let audioTokenId = config.audioTokenId else {
+                throw VLMError.processing("This Gemma 4 was loaded without its audio part.")
+            }
+            let features = embedAudio(audioTower(audio.features)).asType(inputsEmbeds.dtype)
+            let mask = inputIds .== audioTokenId
+            let expected = mask.asType(.int32).sum().item(Int.self)
+            guard expected == features.dim(1) else {
+                throw Gemma4Error.multimodalTokenCountMismatch(
+                    kind: "audio", featureTokens: features.dim(1), promptTokens: expected)
+            }
+            inputsEmbeds = gemma4MaskedScatter(
+                inputTensor: inputsEmbeds,
+                mask: broadcast(expandedDimensions(mask, axis: -1), to: inputsEmbeds.shape),
+                source: features)
+        }
+
         if let image {
+            guard let visionTower, let embedVision else {
+                throw VLMError.processing("This Gemma 4 was loaded without its vision part.")
+            }
             // Images keep their own aspect-preserving sizes: the processor
             // zero-pads them onto a shared canvas and records each real size in
             // frames. Slice each image back out, run the tower on it alone, and
@@ -1653,6 +1690,9 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
         tokenId: Int,
         softTokensPerFrame: Int
     ) throws -> MLXArray {
+        guard let visionTower, let embedVision else {
+            throw VLMError.processing("This Gemma 4 was loaded without its vision part.")
+        }
         var features = visionTower(videoPixelValues)
         features = embedVision(features)
         let cap = min(softTokensPerFrame, features.dim(1))
@@ -1681,7 +1721,7 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
         -> PrepareResult
     {
         let convertedCache = cache.map { $0 }
-        if input.image != nil || input.video != nil {
+        if input.image != nil || input.video != nil || input.audio != nil {
             let (inputsEmbeds, perLayerInputs, tokenTypeIds) = try multimodalInputs(input)
             return try gemma4PrepareMultimodal(
                 inputsEmbeds: inputsEmbeds, perLayerInputs: perLayerInputs,
@@ -1718,12 +1758,17 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Suppresse
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
         var sanitized = languageModel.sanitize(weights: weights)
 
-        // This port currently supports text + vision only.
-        sanitized = sanitized.filter { key, _ in
-            !key.contains("audio_tower") && !key.contains("embed_audio")
+        let unused = config.audioConfiguration == nil
+            ? ["audio_tower", "embed_audio"] : ["vision_tower", "embed_vision"]
+        sanitized = sanitized.filter { key, _ in !unused.contains { key.contains($0) } }
+        // Chips before A17/M3 only emulate bfloat16.
+        if config.audioConfiguration != nil {
+            for (key, value) in sanitized where value.dtype == .bfloat16 {
+                sanitized[key] = value.asType(.float16)
+            }
         }
 
-        if !config.visionConfiguration.useClippedLinears {
+        if config.audioConfiguration == nil, !config.visionConfiguration.useClippedLinears {
             sanitized = sanitized.filter { key, _ in
                 !key.contains("input_min")
                     && !key.contains("input_max")
